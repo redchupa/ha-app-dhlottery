@@ -47,6 +47,7 @@ jobs:
           python dhlotto45/tests/test_restart.py
           python dhlotto45/tests/test_names.py
           python dhlotto45/tests/test_load.py
+          python dhlotto45/tests/test_server_protection.py
           python dhlotto45/tests/test_api_security.py
           python dhlotto45/tests/test_fuzz.py
 
