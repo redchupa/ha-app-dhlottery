@@ -1,5 +1,5 @@
 name: "LotTo"
-version: "2.18.5"
+version: "2.19.0"
 slug: "dhlotto45"
 description: "DH Lottery Lotto 6/45 Add-on with MQTT Discovery - Multi-Account Support"
 url: "https://github.com/redchupa/ha-app-dhlottery"
@@ -17,7 +17,7 @@ panel_title: "LotTo"
 ports:
   60099/tcp: 60099
 ports_description:
-  60099/tcp: "Web UI and API"
+  60099/tcp: "Web interface (Not required for Ingress)"
 hassio_api: true
 hassio_role: default
 homeassistant_api: true
@@ -34,6 +34,7 @@ options:
   mqtt_url: "mqtt://core-mosquitto:1883"
   mqtt_username: ""
   mqtt_password: ""
+  web_password: ""
 schema:
   accounts:
     - username: str
@@ -42,3 +43,4 @@ schema:
   mqtt_url: str?
   mqtt_username: str?
   mqtt_password: password?
+  web_password: password?

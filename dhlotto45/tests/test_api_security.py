@@ -126,5 +126,33 @@ r = ING.get("/api/diagnostics")
 check(r.status_code == 200 and "sampleid" not in r.text and "secretpw" not in r.text and "아빠" not in r.text,
       "진단 리포트(이슈에 공유): 아이디·비밀번호·바꾼 이름 없음")
 
+# ------------------------------------------------ 5. 네트워크 포트 직접 접속(web_password, 보기 전용)
+print("[직접 접속 비밀번호]")
+import direct_access as DA  # noqa: E402
+
+r = LAN.get("/api/dashboard", auth=("x", "anything-long"))
+check(r.status_code == 403, f"web_password 없으면 직접 접속 꺼짐: 비밀번호를 넣어도 403 ({r.status_code})")
+_orig_guard = M._direct_guard
+M._direct_guard = DA.DirectAccessGuard("viewer-pass-123")
+r = LAN.get("/api/dashboard")
+check(r.status_code == 401 and "Basic" in r.headers.get("WWW-Authenticate", ""), f"비밀번호 없으면 401 + 로그인 창 ({r.status_code})")
+r = LAN.get("/api/dashboard", auth=("x", "wrong-password"))
+check(r.status_code == 401, f"틀린 비밀번호 401 ({r.status_code})")
+VIEW = ("아무거나", "viewer-pass-123")
+r = LAN.get("/api/dashboard", auth=VIEW)
+check(r.status_code == 200 and "sampleid" not in r.text and "secretpw" not in r.text, f"맞는 비밀번호: 대시보드 보기 ({r.status_code})")
+r = LAN.get("/", auth=VIEW)
+check(r.status_code == 200 and M.DASHBOARD_CSRF_TOKEN not in r.text, "직접 접속 화면에는 구매용 보안 토큰 없음(보기 전용)")
+for path in ("/api/diagnostics", "/api/calendar/feed", "/api/notify/services", "/api/settings", "/api/ledger/export"):
+    r = LAN.get(path, auth=VIEW)
+    check(r.status_code == 403, f"직접 접속으로는 {path} 못 봄 ({r.status_code})")
+r = LAN.post("/api/purchase", json={"account": "account_1", "action": "lotto_auto_1"}, headers=CSRF, auth=VIEW)
+check(r.status_code == 403, f"직접 접속으로는 CSRF 를 알아도 구매 불가 ({r.status_code})")
+r = LAN.put("/api/prefs", json={"theme": "dark"}, headers=CSRF, auth=VIEW)
+check(r.status_code == 403, f"직접 접속으로는 설정 변경 불가 ({r.status_code})")
+r = ING.get("/api/dashboard")
+check(r.status_code == 200, "사이드바(Ingress)는 비밀번호 없이 그대로")
+M._direct_guard = _orig_guard
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
