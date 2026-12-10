@@ -24,3 +24,11 @@ configuration:
     name: MQTT password
     description: >-
       Password for the MQTT username above. Leave empty when using the automatic connection.
+  web_password:
+    name: Direct access password (optional)
+    description: >-
+      Password asked when the dashboard is opened directly on the network port (default 60099) instead of the sidebar.
+      At least 8 characters; any user name works. Leave empty to keep direct access off (the sidebar always works).
+      Direct access is view-only: purchases and settings stay in the sidebar. Use it on your home network or a VPN, not the open internet.
+network:
+  60099/tcp: Web interface (Not required for Ingress, needs the direct access password)

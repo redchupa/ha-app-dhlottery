@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lotto 45 Add-on Main Application v2.18.5
+Lotto 45 Add-on Main Application v2.19.0
 Home Assistant Add-on for DH Lottery 6/45
 v2.0.8 - Session keep-alive fix + retry path overhaul (full session reset on any error)
 """
@@ -27,6 +27,7 @@ import uvicorn
 
 from dh_lottery_client import DhAPIError, DhLotteryClient, DhLotteryError, DhLotteryLoginError
 import dh_http as H
+import direct_access as DA
 import features as FT
 import insights as IN
 from dh_lotto_645 import DhLotto645, DhLotto645SelMode, DhLotto645Error, _rank_drawed_to_result
@@ -118,7 +119,7 @@ class AccountData:
         # 대시보드에서 실행한 마지막 구매 작업 상태
         self.last_action: Optional[dict] = None
 
-APP_VERSION = "2.18.5"
+APP_VERSION = "2.19.0"
 FIXED_UPDATE_INTERVAL = 3600  # 센서 갱신 주기(초). v2.6.2 부터 설정 옵션 제거
 
 # Configuration variables
@@ -1299,6 +1300,51 @@ if os.path.isdir(_STATIC_DIR):
     app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 
 
+# ── 네트워크 포트 직접 접속(Ingress 없이) ──────────────────────────────────────
+# 직접 포트는 HA 로그인을 거치지 않으므로 web_password(HTTP Basic)가 있어야 열리고, 열려도 보기 전용이다.
+# 비밀번호 없이 열어 두는 경로(예전부터 공개, 별칭·상태만 내보냄): 상태 확인(워치독), 계정 상태, 자체 인증이 있는 캘린더 구독 주소, Ingress 여부 확인.
+DIRECT_OPEN_PATHS = {"/health", "/accounts", "/calendar.ics", "/api/ingress"}
+# 비밀번호를 통과한 직접 접속이 볼 수 있는 GET API (구매·설정 변경·진단·캘린더 비밀번호·알림 목록은 제외)
+DIRECT_VIEWER_PATHS = {"/", "/api/dashboard", "/api/prefs", "/api/number-stats", "/api/insights", "/api/stats"}
+
+
+def _read_web_password() -> str:
+    value = os.getenv("WEB_PASSWORD")
+    if value is None:
+        try:
+            import json as _json
+            with open("/data/options.json", encoding="utf-8") as f:
+                value = (_json.load(f) or {}).get("web_password") or ""
+        except (OSError, ValueError, AttributeError):
+            value = ""
+    return value if isinstance(value, str) else ""
+
+
+_direct_guard = DA.DirectAccessGuard(_read_web_password())
+
+
+@app.middleware("http")
+async def direct_access_gate(request: Request, call_next):
+    host = _client_host(request)
+    if is_ingress_client(host) or request.url.path in DIRECT_OPEN_PATHS:
+        return await call_next(request)
+    result = _direct_guard.check(host, request.headers.get("Authorization"))
+    headers = dict(_SECURITY_HEADERS)
+    if result == DA.DISABLED:
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": "직접 접속이 꺼져 있습니다. HA 사이드바를 쓰거나 web_password 를 정하세요."},
+                                status_code=403, headers=headers)
+        return HTMLResponse(DA.DISABLED_PAGE, status_code=403, headers=headers)
+    if result == DA.LOCKED:
+        return JSONResponse({"detail": "비밀번호를 여러 번 틀려 잠시 막혔습니다. 15분 뒤 다시 시도하세요."},
+                            status_code=429, headers=headers)
+    if result != DA.OK:
+        headers["WWW-Authenticate"] = DA.REALM
+        return JSONResponse({"detail": "password required"}, status_code=401, headers=headers)
+    request.scope["lotto_direct_viewer"] = True
+    return await call_next(request)
+
+
 def is_ingress_request(request: Request) -> bool:
     """Home Assistant Ingress 경유 접근 여부 (Supervisor가 설정하는 헤더로 판단)"""
     return (
@@ -2403,10 +2449,21 @@ def _client_host(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+def _is_direct_viewer(request: Request) -> bool:
+    """네트워크 포트로 직접 들어와 web_password 를 통과한 요청(보기 전용)."""
+    return bool(getattr(request, "scope", {}).get("lotto_direct_viewer"))
+
+
 def _require_ingress(request: Request) -> None:
-    """구매·내역 API 는 HA Ingress(로그인된 HA 사용자) 경유만 허용."""
-    if not is_ingress_client(_client_host(request)):
-        raise HTTPException(status_code=403, detail="Home Assistant 사이드바(Ingress)에서만 사용할 수 있습니다.")
+    """구매·내역 API 는 HA Ingress(로그인된 HA 사용자) 경유만 허용.
+
+    예외: 직접 포트 비밀번호를 통과한 요청은 보기용 GET 몇 개만 허용한다(구매·설정·비밀값은 계속 Ingress 전용).
+    """
+    if is_ingress_client(_client_host(request)):
+        return
+    if _is_direct_viewer(request) and request.method == "GET" and request.url.path in DIRECT_VIEWER_PATHS:
+        return
+    raise HTTPException(status_code=403, detail="Home Assistant 사이드바(Ingress)에서만 사용할 수 있습니다.")
 
 
 _SECURITY_HEADERS = {
@@ -2424,7 +2481,7 @@ async def root(request: Request):
     # 직접 포트 접근에는 개인 설정·보안 토큰을 내보내지 않는다(기본값만, 토큰은 빈 값).
     # CORS 가 모든 출처의 읽기를 허용하므로, 토큰을 넣으면 다른 사이트가 같은 네트워크에서 읽어 갈 수 있다.
     ingress = is_ingress_client(_client_host(request))
-    prefs = _load_prefs() if ingress else normalize_prefs({})
+    prefs = _load_prefs() if (ingress or _is_direct_viewer(request)) else normalize_prefs({})
     # <script type=application/json> 안에 넣으므로 <, >, & 를 유니코드 이스케이프해 태그 탈출을 막는다.
     prefs_json = (
         _json.dumps(prefs, ensure_ascii=False)
