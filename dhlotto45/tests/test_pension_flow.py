@@ -59,6 +59,10 @@ class FakeBrowser(B.DhPensionBrowser):
         self.calls.append(expr)
         if "typeof selNumberPopup" in expr:
             return True
+        m = re.search(r"const g = (\d)|getElementById\('group_sel(\d)'\)", expr)
+        if m:
+            g = m.group(1) or m.group(2)
+            return '{"found": true, "target": true, "all": false, "checked": ["group_sel%s"]}' % g
         return None
 
     async def _wait_ajax_idle(self, tab, timeout):
@@ -158,6 +162,134 @@ check(str(published.get("pension720_purchase_error", "")).startswith("⚠️") a
       "추가 티켓이 보이면 오류 센서에 경고(없음으로 지우지 않음)")
 cnt = M.pension_daily_tracker.get_today_count("sampleid01")
 check(cnt == 2, f"하루 한도는 화면에 보인 2매로 셈 ({cnt})")
+
+
+# ------------------------------------------------ 4. 이슈 #4: '모든 조'로 5매 결제 방지
+print("[조 선택 확인 — 이슈 #4]")
+ok = '{"found": true, "target": true, "all": false, "checked": ["group_sel4"]}'
+check(B.group_selection_ok(ok, 4), "요청 조만 선택 → 통과")
+check(not B.group_selection_ok('{"found": true, "target": false, "all": true, "checked": ["group_sel0"]}', 4), "모든 조 → 중단")
+check(not B.group_selection_ok('{"found": true, "target": true, "all": true, "checked": ["group_sel0", "group_sel4"]}', 4), "모든 조 같이 켜짐 → 중단")
+check(not B.group_selection_ok('{"found": false}', 4), "라디오 없음 → 중단")
+check(not B.group_selection_ok(None, 4), "읽기 실패 → 중단")
+check(not B.group_selection_ok("garbage", 4), "깨진 값 → 중단")
+check(B.cart_anomaly("모든조 447213 1,000원", 4, "447213") != "", "장바구니에 모든조 → 감지")
+check(B.cart_anomaly("1조 447213\n2조 447213\n4조 447213", 4, "447213") != "", "다른 조 줄 → 감지")
+check(B.cart_anomaly("4조 447213 1,000원", 4, "447213") == "", "요청 줄만 → 통과")
+check(B.cart_anomaly("", 4, "447213") == "", "화면 글자 없음 → 다른 안전장치에 맡김")
+check(B.order_confirm_mismatch("5매 5,000원 구매하시겠습니까?", 1), "확인창 5매 → 취소")
+check(not B.order_confirm_mismatch("1매 1,000원 구매하시겠습니까?", 1), "확인창 1매 → 수락")
+check(not B.order_confirm_mismatch("구매하시겠습니까?", 1), "매수 없는 확인창 → 수락")
+
+
+class GroupStuckBrowser(FakeBrowser):
+    """조 클릭이 먹지 않아 '모든 조'가 남는 사이트를 흉내."""
+
+    async def _safe_eval(self, tab, expr):
+        self.calls.append(expr)
+        if "typeof selNumberPopup" in expr:
+            return True
+        if "group_sel" in expr:
+            return '{"found": true, "target": false, "all": true, "checked": ["group_sel0"]}'
+        if "num_full_list" in expr or "numdgroup" in expr:
+            return "447213"
+        return None
+
+
+class ResetAfterDigitsBrowser(FakeBrowser):
+    """번호 입력 뒤 조 선택이 '모든 조'로 되돌아가는 사이트를 흉내."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.digits_done = False
+
+    async def _safe_eval(self, tab, expr):
+        self.calls.append(expr)
+        if "typeof selNumberPopup" in expr:
+            return True
+        if "num_full_list" in expr:
+            self.digits_done = True
+            return 6
+        if "numdgroup" in expr:
+            return "447213"
+        if "group_sel" in expr:
+            if self.digits_done:
+                return '{"found": true, "target": false, "all": true, "checked": ["group_sel0"]}'
+            return '{"found": true, "target": true, "all": false, "checked": ["group_sel4"]}'
+        return None
+
+
+class CartAllBrowser(FakeBrowser):
+    async def _safe_eval(self, tab, expr):
+        r = await super()._safe_eval(tab, expr)
+        if "numdgroup" in expr:
+            return "447213"
+        if "document.body.innerText" in expr:
+            return "선택번호 모든조 447213"
+        return r
+
+    async def _check_soldout(self, tab):
+        return False, ""
+
+
+for cls, label in ((GroupStuckBrowser, "조 클릭 실패"), (ResetAfterDigitsBrowser, "번호 입력 후 조 초기화"), (CartAllBrowser, "장바구니에 모든 조")):
+    fb = cls(idle_results=[], tickets=[{"no": 1, "group": 4, "numbers": "447213"}])
+    try:
+        asyncio.run(fb._purchase_manual(FakeTab(), 4, "447213"))
+        check(False, f"{label}: 예외로 중단")
+    except B.DhPensionBrowserError as e:
+        check("지출 없음" in str(e), f"{label}: 결제 전 중단 문구 ({str(e)[:60]})")
+        check(not getattr(e, "uncertain", False), f"{label}: 확정 미구매")
+    check("doOrder()" not in fb.calls, f"{label}: doOrder(결제) 호출 안 함")
+    if cls is not CartAllBrowser:
+        check("doVerify()" not in fb.calls, f"{label}: 번호확정(doVerify)도 안 함")
+
+print("[자동 구매도 조 확인]")
+fb = GroupStuckBrowser(idle_results=[])
+try:
+    asyncio.run(fb._purchase(FakeTab(), 1))
+    check(False, "자동: 조 확인 실패 시 중단")
+except B.DhPensionBrowserError as e:
+    check("지출 없음" in str(e), "자동: 결제 전 중단")
+check("doOrder()" not in fb.calls, "자동: doOrder 호출 안 함")
+
+print("[정상 수동 1매 + 금액 기록]")
+
+
+class ManualOkBrowser(FakeBrowser):
+    async def _safe_eval(self, tab, expr):
+        r = await super()._safe_eval(tab, expr)
+        if "numdgroup" in expr:
+            return "447213"
+        return r
+
+    async def _check_soldout(self, tab):
+        return False, ""
+
+
+fb = ManualOkBrowser(idle_results=[], tickets=[{"no": 1, "group": 4, "numbers": "447213"}])
+res = asyncio.run(fb._purchase_manual(FakeTab(), 4, "447213"))
+check(res["group"] == 4 and fb.calls.count("doOrder()") == 1, "정상: 1회 결제")
+order_i = fb.calls.index("doOrder()")
+check(any("group_sel" in c for c in fb.calls[:order_i]), "결제 전에 조 상태 확인")
+reset_i = next(i for i, c in enumerate(fb.calls) if "resetNumber()" in c and "num_full_list" not in c)
+grp_i = next(i for i, c in enumerate(fb.calls) if "const g = 4" in c)
+check(reset_i < grp_i, "초기화는 조 선택보다 먼저")
+digit_js = next(c for c in fb.calls if "num_full_list" in c)
+check("if (false)" in digit_js, "번호 입력 단계에서는 초기화 안 함(조 선택 유지)")
+
+fb = ManualOkBrowser(idle_results=[], tickets=[{"no": i, "group": i, "numbers": "447213"} for i in range(1, 6)])
+
+
+async def run_do_buy_manual():
+    async def fake_session(work):
+        return await work(FakeTab())
+    fb._session = fake_session
+    return await fb._do_buy_manual(4, "447213")
+
+
+r = asyncio.run(run_do_buy_manual())
+check(r["amount"] == 5000 and len(r["extra_tickets"]) == 4, f"5매가 보이면 금액 5000원으로 기록 ({r['amount']})")
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
