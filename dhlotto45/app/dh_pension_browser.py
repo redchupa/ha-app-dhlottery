@@ -19,6 +19,7 @@ HTTP 클라이언트(aiohttp)로는 "로그인후 이용" 거부(E001)를 넘지
 import dh_http as H
 import asyncio
 import json
+import re
 import logging
 import time
 from typing import Awaitable, Callable, Optional
@@ -210,6 +211,115 @@ def validate_manual_selection(group, digits):
     return g, d
 
 
+# 조 라디오 선택 + 확인(v2.19.2, 이슈 #4). 라벨 클릭 → 안 되면 라디오 직접 클릭 →
+# 그래도 안 되면 checked 를 직접 설정한다. 반환은 현재 상태(JSON) — 판정은
+# group_selection_ok() 로 한다. '모든 조'(group_sel0)가 선택돼 있으면 5매가 결제된다.
+GROUP_SELECT_JS = """
+(() => {
+  const g = %d;
+  const t = document.getElementById('group_sel' + g);
+  if (t && !t.checked) {
+    const lab = document.querySelector('label[for="group_sel' + g + '"]');
+    try { if (lab) lab.click(); } catch (e) {}
+    try { if (!t.checked) t.click(); } catch (e) {}
+    if (!t.checked) {
+      document.querySelectorAll('input[id^="group_sel"]').forEach(r => { if (r !== t) r.checked = false; });
+      t.checked = true;
+      t.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+  }
+  const all = document.getElementById('group_sel0');
+  const checked = Array.from(document.querySelectorAll('input[id^="group_sel"]'))
+    .filter(r => r.checked).map(r => r.id);
+  return JSON.stringify({found: !!t, target: !!(t && t.checked), all: !!(all && all.checked), checked: checked});
+})()
+"""
+GROUP_STATE_JS = """
+(() => {
+  const t = document.getElementById('group_sel%d');
+  const all = document.getElementById('group_sel0');
+  const checked = Array.from(document.querySelectorAll('input[id^="group_sel"]'))
+    .filter(r => r.checked).map(r => r.id);
+  return JSON.stringify({found: !!t, target: !!(t && t.checked), all: !!(all && all.checked), checked: checked});
+})()
+"""
+GROUP_SELECT_TRIES = 3
+# 번호확정(doVerify) 뒤, 결제(doOrder) 전에 화면에 보이는 글자(장바구니/선택 목록 확인용)
+VISIBLE_TEXT_JS = "(() => (document.body && document.body.innerText) || '')()"
+
+
+def parse_group_state(raw) -> dict:
+    """GROUP_*_JS 결과(JSON 문자열)를 dict 로. 실패하면 빈 dict(= 선택 안 됨으로 판정)."""
+    if isinstance(raw, dict):
+        return raw
+    try:
+        d = json.loads(raw) if isinstance(raw, str) else {}
+    except (TypeError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def group_selection_ok(state, group: int) -> bool:
+    """요청한 조 하나만 선택됐고 '모든 조'(group_sel0)는 꺼져 있을 때만 True.
+
+    이게 False 인데 결제하면 '모든 조' 5매(5,000원)가 결제될 수 있다(이슈 #4).
+    """
+    st = parse_group_state(state)
+    if not st.get("found") or not st.get("target") or st.get("all"):
+        return False
+    checked = st.get("checked")
+    if isinstance(checked, list) and checked and checked != [f"group_sel{group}"]:
+        return False
+    return True
+
+
+def cart_anomaly(text, group: int, digits: str) -> str:
+    """결제 전 화면 글자에서 '요청한 1줄' 외의 줄이 보이면 이유 문자열(없으면 "").
+
+    - '모든 조' + 같은 번호가 보이면 5매 주문 상태.
+    - 같은 번호가 다른 조로도 보이면 여러 줄이 담긴 상태.
+    화면 구조가 달라 아무것도 못 찾으면 "" (다른 안전장치에 맡김).
+    """
+    t = str(text or "")
+    if not digits:
+        return ""
+    if re.search(r"모든\s*조[^0-9]{0,12}" + re.escape(digits), t):
+        return f"'모든 조'로 {digits}가 담겨 있습니다(5매 주문 상태)"
+    groups = {
+        int(m.group(1))
+        for m in re.finditer(r"([1-5])\s*조[^0-9]{0,12}" + re.escape(digits), t)
+    }
+    others = sorted(g for g in groups if g != group)
+    if others:
+        return (
+            f"요청한 {group}조 외에 "
+            + ", ".join(f"{g}조" for g in others)
+            + f" {digits}도 담겨 있습니다"
+        )
+    return ""
+
+
+def order_confirm_mismatch(message, expected_count: int) -> bool:
+    """결제 확인창 문구에 요청보다 많은 매수(예: '5매')가 보이면 True(→ 취소)."""
+    t = str(message or "")
+    for m in re.finditer(r"(\d+)\s*매", t):
+        try:
+            if int(m.group(1)) > expected_count:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def group_abort_message(group: int, digits: str, state) -> str:
+    st = parse_group_state(state)
+    return (
+        f"{group}조 선택이 확인되지 않아 구매하지 않았습니다(결제 전 중단, 지출 없음). "
+        f"'모든 조'로 5매가 결제되는 것을 막기 위함입니다. 상태={st or '읽기 실패'} "
+        f"(요청 {group}조 {digits})"
+    )
+
+
 def classify_purchase_failure(text):
     """doOrder 실패 시 화면/다이얼로그 텍스트로 사유를 분류 → (category, message, uncertain).
 
@@ -312,6 +422,8 @@ class DhPensionBrowser:
         self.nav_timeout = nav_timeout
         self._log = logger or _LOGGER
         self._lock = asyncio.Lock()  # 같은 계정 구매 직렬화(이중 지출 방지)
+        self._order_expect = None  # doOrder 확인창에서 허용할 최대 매수(이슈 #4)
+        self._order_blocked = None
 
     # ------------------------------------------------------------------ public
 
@@ -508,11 +620,13 @@ class DhPensionBrowser:
             ticket = await self._purchase_manual(tab, group, digits)
             extra = ticket.pop("extra", [])
             round_no = await self._resolve_round()
-            amount = PENSION_PRICE
+            # 완료 화면에 더 보인 티켓까지 실제 결제 금액으로 기록(이슈 #4: 5매인데 1000원으로 남던 문제)
+            amount = PENSION_PRICE * (1 + len(extra))
             numbers = f"{ticket['group']}조 {ticket['numbers']}"
             self._log.info(
-                f"[PENSION-BR] 수동구매 완료: {numbers}, {amount}원 "
-                f"({time.monotonic() - t0:.1f}s)"
+                f"[PENSION-BR] 수동구매 완료: {numbers}, {amount}원"
+                + (f" (화면 기준 {1 + len(extra)}매)" if extra else "")
+                + f" ({time.monotonic() - t0:.1f}s)"
             )
             return {
                 "round": round_no,
@@ -599,13 +713,21 @@ class DhPensionBrowser:
         """alert/confirm 다이얼로그를 자동 수락(doOrder 확인창, 로그인 실패 알림 등)."""
         try:
             async def _on_dialog(event):
+                msg = ""
                 try:
-                    self._dialog_msgs.append(getattr(event, "message", "") or "")
+                    msg = getattr(event, "message", "") or ""
+                    self._dialog_msgs.append(msg)
                 except Exception:  # noqa: BLE001
                     pass
+                # 결제 확인창에 요청보다 많은 매수가 보이면 취소(이슈 #4 안전장치)
+                accept = True
+                expect = getattr(self, "_order_expect", None)
+                if expect and order_confirm_mismatch(msg, expect):
+                    accept = False
+                    self._order_blocked = msg
                 try:
                     await tab.send(
-                        cdp_page.handle_java_script_dialog(accept=True)
+                        cdp_page.handle_java_script_dialog(accept=accept)
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -858,7 +980,17 @@ class DhPensionBrowser:
         # 구매 확정(확인 다이얼로그는 자동 수락). 여기가 "돌이킬 수 없는" 시작점.
         dialogs_before = len(self._dialog_msgs)
         self._log.info("[PENSION-BR] 구매 확정 요청(doOrder)")
-        await self._safe_eval(tab, "doOrder()")
+        self._order_expect = count
+        self._order_blocked = None
+        try:
+            await self._safe_eval(tab, "doOrder()")
+        finally:
+            self._order_expect = None
+        if self._order_blocked:
+            raise DhPensionBrowserError(
+                f"결제 확인창에 요청({count}매)보다 많은 매수가 보여 결제를 취소했습니다"
+                f"(지출 없음): {self._order_blocked[:120]}"
+            )
 
         # 티켓 렌더 대기 + 실패 시 사유 분류(예치금·한도·시간·매진 등 → 확정 미구매,
         # 분류 불가만 불확실 처리로 이중지출 방지).
@@ -883,20 +1015,9 @@ class DhPensionBrowser:
 
         # 조 선택: 물리 클릭(Element.click)은 숨김/미렌더 요소의 좌표를 못 구해
         # "could not find position" 으로 실패한다(5매 구매 실패 원인). 페이지 내 JS
-        # 클릭으로 수행(숨김 요소에도 동작)하고, 실패해도 doAuto 가 조를 자동 배정하므로
-        # 치명적이지 않다.
-        await self._safe_eval(
-            tab,
-            '(() => { var l = document.querySelector('
-            f"'label[for=\"group_sel{jo}\"]'"
-            '); if (l) { l.click(); return true; } '
-            'var r = document.getElementById('
-            f"'group_sel{jo}'"
-            '); if (r) { r.checked = true; '
-            "r.dispatchEvent(new Event('change', {bubbles: true})); return true; } "
-            'return false; })()',
-        )
-        await asyncio.sleep(0.2)
+        # 클릭으로 수행하고, 실제로 그 조만 선택됐는지 확인한다. '모든 조'가 남아 있으면
+        # 한 줄이 5매가 되므로(이슈 #4) 확인이 안 되면 결제 없이 중단한다.
+        await self._select_group(tab, jo, "자동")
 
         await self._safe_eval(tab, "doAuto()")
         await asyncio.sleep(0.5)
@@ -945,7 +1066,17 @@ class DhPensionBrowser:
         self._log.info(
             f"[PENSION-BR] 수동 구매 확정 요청(doOrder) {group}조 {digits}"
         )
-        await self._safe_eval(tab, "doOrder()")
+        self._order_expect = 1
+        self._order_blocked = None
+        try:
+            await self._safe_eval(tab, "doOrder()")
+        finally:
+            self._order_expect = None
+        if self._order_blocked:
+            raise DhPensionBrowserError(
+                "결제 확인창에 요청(1매)보다 많은 매수가 보여 결제를 취소했습니다"
+                f"(지출 없음): {self._order_blocked[:120]}"
+            )
 
         # 티켓 렌더 대기 + 실패 사유 분류(예치금·한도·시간·매진·빈장바구니 → 확정
         # 미구매, 분류 불가만 불확실 처리).
@@ -982,27 +1113,28 @@ class DhPensionBrowser:
         await self._safe_eval(tab, "selNumberPopup()")
         await asyncio.sleep(0.5)
 
-        # 조 선택(자동 경로와 동일한 JS 클릭).
+        # 이슈 #4: 예전에는 조를 고른 뒤 번호 입력 단계에서 resetNumber()를 불러
+        # 조 선택이 '모든 조'로 되돌아갈 수 있었고, 확인 없이 결제해 5매가 나갔다.
+        # 이제 먼저 초기화 → 조 선택(확인·재시도) → 번호 입력(초기화 없음) → 조 재확인.
         await self._safe_eval(
-            tab,
-            '(() => { var l = document.querySelector('
-            f"'label[for=\"group_sel{group}\"]'"
-            '); if (l) { l.click(); return true; } '
-            'var r = document.getElementById('
-            f"'group_sel{group}'"
-            '); if (r) { r.checked = true; '
-            "r.dispatchEvent(new Event('change', {bubbles: true})); return true; } "
-            'return false; })()',
+            tab, "(() => { try { if (typeof resetNumber === 'function') resetNumber(); } catch (e) {} return true; })()"
         )
         await asyncio.sleep(0.2)
+        if not await self._select_group(tab, group, digits):
+            return False
 
         # 6자리 수동 입력 후, 팝업에 표시된 현재 번호를 읽어온다.
-        observed = await self._set_manual_digits(tab, digits)
+        observed = await self._set_manual_digits(tab, digits, reset=False)
         if observed != digits:
             self._log.warning(
                 f"[PENSION-BR] 수동 입력 확인 실패: 요청 {digits}, 관측 {observed!r}"
             )
             return False
+
+        # 번호 입력이 조 선택을 바꾸지 않았는지 번호확정 직전에 다시 확인.
+        state = await self._safe_eval(tab, GROUP_STATE_JS % group)
+        if not group_selection_ok(state, group):
+            raise DhPensionBrowserError(group_abort_message(group, digits, state))
 
         # 번호확정(doVerify): 매진/중복이면 서버가 알림으로 거부.
         dialogs_before = len(self._dialog_msgs)
@@ -1036,7 +1168,34 @@ class DhPensionBrowser:
         if not verified:
             raise DhPensionBrowserError(verify_timeout_message(f"{group}조 {digits}"))
         await asyncio.sleep(0.2)
+
+        # 결제 전 마지막 확인: 화면(장바구니/선택 목록)에 '모든 조'나 다른 조 줄이 보이면 중단.
+        anomaly = cart_anomaly(await self._safe_eval(tab, VISIBLE_TEXT_JS), group, digits)
+        if anomaly:
+            raise DhPensionBrowserError(
+                f"결제 전 확인에서 {anomaly}. 구매하지 않았습니다(지출 없음). "
+                "번호확정으로 담긴 줄은 결제되지 않으며, 동행복권 화면을 새로 열면 비워집니다."
+            )
         return True
+
+    async def _select_group(self, tab, group: int, digits: str) -> bool:
+        """조 라디오를 선택하고 실제로 선택됐는지 확인(최대 GROUP_SELECT_TRIES 회).
+
+        끝내 확인이 안 되면 False → 호출부가 결제 없이 중단한다.
+        """
+        state = None
+        for attempt in range(1, GROUP_SELECT_TRIES + 1):
+            await self._safe_eval(tab, GROUP_SELECT_JS % group)
+            await asyncio.sleep(0.3)
+            state = await self._safe_eval(tab, GROUP_STATE_JS % group)
+            if group_selection_ok(state, group):
+                return True
+            self._log.warning(
+                f"[PENSION-BR] {group}조 선택 확인 실패({attempt}/{GROUP_SELECT_TRIES}): "
+                f"{parse_group_state(state)}"
+            )
+            await asyncio.sleep(0.5)
+        raise DhPensionBrowserError(group_abort_message(group, digits, state))
 
     async def _check_soldout(self, tab):
         """doVerify 후 '이미 판매 완료' 모달이 떴는지 DOM에서 확인 → (bool, 추천번호문자열).
@@ -1066,7 +1225,7 @@ class DhPensionBrowser:
         except Exception:  # noqa: BLE001
             return False, ""
 
-    async def _set_manual_digits(self, tab, digits: str) -> str:
+    async def _set_manual_digits(self, tab, digits: str, reset: bool = True) -> str:
         """6자리를 숫자버튼 순서 클릭으로 입력하고, 선택된 번호(6자리)를 읽어 반환.
 
         실제 모바일 팝업 구조(진단으로 확인): '2. 6자리 번호 선택' 영역의 숫자 버튼
@@ -1078,7 +1237,7 @@ class DhPensionBrowser:
         d = "".join(c for c in str(digits) if c.isdigit())[:6]
         click_js = """
         (() => {
-          try { if (typeof resetNumber === 'function') resetNumber(); } catch (e) {}
+          if (%s) { try { if (typeof resetNumber === 'function') resetNumber(); } catch (e) {} }
           const want = "%s";
           const btns = Array.from(document.querySelectorAll('.num_full_list .numsgroup'));
           const byDigit = {};
@@ -1087,7 +1246,7 @@ class DhPensionBrowser:
           for (const ch of want) { const b = byDigit[ch]; if (b) { b.click(); clicked++; } }
           return clicked;
         })()
-        """ % d
+        """ % ("true" if reset else "false", d)
         await self._safe_eval(tab, click_js)
         await asyncio.sleep(0.4)
         read_js = """
