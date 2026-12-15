@@ -51,7 +51,7 @@ DEFAULT_SETTINGS = {
         "service": "",               # 추가 알림 서비스(예: notify.mobile_app_my_phone)
         "win": True,                 # 당첨 알림
         "purchase": True,            # 구매 결과 알림
-        "low_deposit": True,         # 예치금 부족 알림
+        "low_deposit": False,        # 예치금 부족 알림(선택, 기본 꺼짐 — v2.19.3)
         "low_deposit_threshold": 5000,
         "weekly_report": False,      # 일요일 09시 주간 리포트(v2.12.0)
         "deadline_reminder": False,  # 토요일 18시 '이번 주 로또 아직 안 샀어요'
@@ -181,6 +181,25 @@ def normalize_settings(raw) -> dict:
     budget = {"monthly": IN.normalize_budget(b_in.get("monthly"))}
     return {"notify": notify, "favorites": favorites, "auto_buy": auto_buy, "budget": budget,
             "account_names": normalize_account_names(p.get("account_names"))}
+
+
+MIGR_LOW_DEPOSIT_KEY = "migr:low_deposit_optin"
+
+
+def migrate_low_deposit_optin(raw_settings, state) -> dict | None:
+    """v2.19.3 일회성 전환: 예전 기본값(켜짐)으로 저장돼 있던 예치금 부족 알림을 한 번 끈다.
+
+    이미 전환했으면(state 에 표시) None. 저장할 설정이 있으면 그 설정을, 바꿀 게 없으면 None 을 돌려준다.
+    표시는 호출한 쪽이 저장에 성공한 뒤 남긴다(이후 사용자가 다시 켜면 그대로 유지).
+    """
+    if not isinstance(state, dict) or state.get(MIGR_LOW_DEPOSIT_KEY):
+        return None
+    notify = raw_settings.get("notify") if isinstance(raw_settings, dict) else None
+    if not isinstance(notify, dict) or notify.get("low_deposit") is not True:
+        return None
+    s = normalize_settings(raw_settings)
+    s["notify"]["low_deposit"] = False
+    return s
 
 
 def merge_settings(current, change) -> dict:

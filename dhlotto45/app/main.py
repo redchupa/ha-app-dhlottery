@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Lotto 45 Add-on Main Application v2.19.2
+Lotto 45 Add-on Main Application v2.19.3
 Home Assistant Add-on for DH Lottery 6/45
 v2.0.8 - Session keep-alive fix + retry path overhaul (full session reset on any error)
 """
@@ -119,7 +119,7 @@ class AccountData:
         # 대시보드에서 실행한 마지막 구매 작업 상태
         self.last_action: Optional[dict] = None
 
-APP_VERSION = "2.19.2"
+APP_VERSION = "2.19.3"
 FIXED_UPDATE_INTERVAL = 3600  # 센서 갱신 주기(초). v2.6.2 부터 설정 옵션 제거
 
 # Configuration variables
@@ -1255,6 +1255,10 @@ async def lifespan(app: FastAPI):
         _restore_runtime_state()
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[STATE] 지난 실행 상태 복원 실패(무시): {e}")
+    try:
+        _migrate_low_deposit_optin()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[FEAT] 예치금 부족 알림 전환 실패(무시): {e}")
     # 웹(대시보드·watchdog /health)을 먼저 띄우고 계정 로그인은 뒤에서 한다. 동행복권이 느리거나 점검 중이어도
     # HA 가 애드온을 '응답 없음'으로 보고 다시 시작하는 일(→ 재시작마다 로그인 반복)이 없게 한다.
     _app_tasks.clear()
@@ -3112,6 +3116,23 @@ def _save_state() -> None:
         _write_json(FT.STATE_FILE, _state())
     except OSError as e:
         logger.warning(f"[FEAT] 상태 저장 실패: {e}")
+
+
+def _migrate_low_deposit_optin() -> None:
+    """v2.19.3: 예치금 부족 알림이 선택 옵션이 되면서, 기존에 켜져 있던 설정을 업데이트 후 한 번만 끈다."""
+    st = _state()
+    if st.get(FT.MIGR_LOW_DEPOSIT_KEY):
+        return
+    new = FT.migrate_low_deposit_optin(_read_json(FT.SETTINGS_FILE, {}), st)
+    if new is not None:
+        try:
+            _write_json(FT.SETTINGS_FILE, new)
+        except OSError as e:
+            logger.warning(f"[FEAT] 예치금 부족 알림 전환 저장 실패(다음 시작 때 다시 시도): {e}")
+            return
+        logger.info("[FEAT] 예치금 부족 알림이 선택 옵션으로 바뀌어 껐습니다. 필요하면 대시보드 알림 설정에서 다시 켜세요.")
+    st[FT.MIGR_LOW_DEPOSIT_KEY] = True
+    _save_state()
 
 
 def _spawn(coro) -> None:
