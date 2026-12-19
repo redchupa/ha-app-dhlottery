@@ -14,11 +14,17 @@ _LOGGER = logging.getLogger(__name__)
 
 TOPIC_PREFIX = "dhlotto"
 
+# Each device stands for one DH Lottery account: the service's name as
+# manufacturer, "Account" as model and the add-on's version as sw_version.
+# Sponsor links belong in the README only.
+DEVICE_MANUFACTURER = "dhlottery.co.kr"
+DEVICE_MODEL = "Account"
+
 
 class MQTTDiscovery:
     """MQTT Discovery helper class"""
 
-    def __init__(self, mqtt_url: str, username: Optional[str] = None, password: Optional[str] = None, client_id_suffix: str = ""):
+    def __init__(self, mqtt_url: str, username: Optional[str] = None, password: Optional[str] = None, client_id_suffix: str = "", sw_version: str = ""):
         """Initialize MQTT Discovery
 
         Args:
@@ -26,6 +32,7 @@ class MQTTDiscovery:
             username: MQTT username (optional)
             password: MQTT password (optional)
             client_id_suffix: Client ID suffix for beta version (optional)
+            sw_version: Add-on version shown on each device (optional)
         """
         # Parse MQTT URL
         self.broker, self.port = self._parse_mqtt_url(mqtt_url)
@@ -40,6 +47,7 @@ class MQTTDiscovery:
         self.last_error = ""
         self._last_logged_rc = None
         self.topic_prefix = TOPIC_PREFIX + client_id_suffix if client_id_suffix else TOPIC_PREFIX
+        self.sw_version = sw_version
 
     @staticmethod
     def _parse_mqtt_url(mqtt_url: str) -> tuple:
@@ -147,6 +155,22 @@ class MQTTDiscovery:
         if rc != 0:
             _LOGGER.warning(f"[MQTT] 브로커 연결 끊김(코드 {rc}) — 자동으로 다시 연결합니다")
 
+    def _device(self, device_identifier: str, device_name: str) -> Dict[str, Any]:
+        """Device block shared by every entity of one account.
+
+        The identifier never changes, so Home Assistant updates the device an
+        older version made instead of making a new one.
+        """
+        device: Dict[str, Any] = {
+            "identifiers": [device_identifier],
+            "name": device_name,
+            "manufacturer": DEVICE_MANUFACTURER,
+            "model": DEVICE_MODEL,
+        }
+        if self.sw_version:
+            device["sw_version"] = self.sw_version
+        return device
+
     def publish_sensor_discovery(
         self,
         sensor_id: str,
@@ -202,13 +226,7 @@ class MQTTDiscovery:
             "object_id": object_id,
             "state_topic": state_topic,
             "has_entity_name": False,  # Prevent device name prefix
-            "device": {
-                "identifiers": [device_identifier],
-                "name": device_name,
-                "manufacturer": "dhlottery.co.kr",
-                "model": "토스 1000-1261-7813 우*만",
-                "sw_version": "커피 한잔은 사랑입니다",
-            },
+            "device": self._device(device_identifier, device_name),
         }
 
         # Optional fields
@@ -332,13 +350,7 @@ class MQTTDiscovery:
             "object_id": object_id,
             "command_topic": command_topic,
             "has_entity_name": False,  # Prevent device name prefix
-            "device": {
-                "identifiers": [device_identifier],
-                "name": device_name,
-                "manufacturer": "dhlottery.co.kr",
-                "model": "토스 1000-1261-7813 우*만",
-                "sw_version": "커피 한잔은 사랑입니다",
-            },
+            "device": self._device(device_identifier, device_name),
         }
 
         # Optional fields
@@ -449,13 +461,7 @@ class MQTTDiscovery:
             "min": min_length,
             "max": max_length,
             "has_entity_name": False,  # Prevent device name prefix
-            "device": {
-                "identifiers": [device_identifier],
-                "name": device_name,
-                "manufacturer": "dhlottery.co.kr",
-                "model": "토스 1000-1261-7813 우*만",
-                "sw_version": "커피 한잔은 사랑입니다",
-            },
+            "device": self._device(device_identifier, device_name),
         }
 
         # Optional fields

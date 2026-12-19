@@ -119,7 +119,7 @@ class AccountData:
         # 대시보드에서 실행한 마지막 구매 작업 상태
         self.last_action: Optional[dict] = None
 
-APP_VERSION = "2.19.3"
+APP_VERSION = "2.19.4"
 FIXED_UPDATE_INTERVAL = 3600  # 센서 갱신 주기(초). v2.6.2 부터 설정 옵션 제거
 
 # Configuration variables
@@ -1029,6 +1029,7 @@ async def init_clients():
             username=os.getenv("MQTT_USERNAME"),
             password=os.getenv("MQTT_PASSWORD"),
             client_id_suffix=client_id_suffix,
+            sw_version=APP_VERSION,
         )
 
         # 연결·재연결될 때마다 버튼 등록·명령 구독·센서 재발행(_mqtt_on_ready). 처음에 브로커가 아직

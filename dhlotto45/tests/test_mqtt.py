@@ -264,5 +264,49 @@ finally:
     M.asyncio.sleep = orig_sleep
 check(calls and all(c is False for c in calls), f"판매 시간에는 평소 조회(강제 아님) ({calls})")
 
+
+# ------------------------------------------------ v2.19.4: plain device details
+print("[기기 정보]")
+import json  # noqa: E402
+
+
+class Published:
+    rc = 0
+
+    def wait_for_publish(self):
+        return None
+
+
+class RecordingClient(FakeClient):
+    def publish(self, topic, payload, qos=0, retain=False):
+        super().publish(topic, payload, qos=qos, retain=retain)
+        return Published()
+
+
+dc = MD.MQTTDiscovery("mqtt://core-mosquitto:1883", sw_version="9.9.9")
+dc.client = RecordingClient()
+dc.connected = True
+ident, dname = "dhlotto_addon_sampleid01", "DH Lottery Addon (sampleid01)"
+check(dc.publish_sensor_discovery(sensor_id="lotto45_balance", name="예치금", state_topic="s/t",
+                                  username="sampleid01", device_name=dname, device_identifier=ident),
+      "센서 디스커버리 발행")
+check(dc.publish_button_discovery(button_id="buy_auto_1", name="로또 1매 자동 구매", command_topic="c/t",
+                                  username="sampleid01", device_name=dname, device_identifier=ident),
+      "버튼 디스커버리 발행")
+check(dc.publish_input_text_discovery(input_id="manual_numbers", name="수동 번호", state_topic="s/t",
+                                      command_topic="c/t", username="sampleid01", device_name=dname,
+                                      device_identifier=ident),
+      "입력 디스커버리 발행")
+devices = [json.loads(p)["device"] for t, p, _r in dc.client.pubs if t.endswith("/config")]
+plain = {"identifiers": [ident], "name": dname, "manufacturer": "dhlottery.co.kr",
+         "model": "Account", "sw_version": "9.9.9"}
+check(len(devices) == 3 and all(d == plain for d in devices),
+      f"기기 정보: 식별자 그대로, 제조사·모델·버전만 평범한 값 ({devices})")
+check((MD.DEVICE_MANUFACTURER, MD.DEVICE_MODEL) == ("dhlottery.co.kr", "Account"), "기기 정보 상수")
+src_main = open(os.path.join(HERE, "..", "app", "main.py"), encoding="utf-8").read()
+check("sw_version=APP_VERSION" in src_main, "기기 버전 = 애드온 버전(APP_VERSION)")
+cfg_text = open(os.path.join(HERE, "..", "config.yaml"), encoding="utf-8").read()
+check(f'version: "{M.APP_VERSION}"' in cfg_text, "APP_VERSION 과 config.yaml 버전이 같음")
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
